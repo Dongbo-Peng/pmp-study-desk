@@ -116,6 +116,25 @@ const demoQuestions: Question[] = [
   },
 ];
 
+type PracticeSession = { queue: string[]; index: number };
+type PracticeSessions = Partial<Record<PracticeMode, PracticeSession>>;
+const emptySession: PracticeSession = { queue: [], index: 0 };
+
+function filterSession(session: PracticeSession, keep: (id: string) => boolean): PracticeSession {
+  return {
+    queue: session.queue.filter(keep),
+    index: session.queue.slice(0, session.index).filter(keep).length,
+  };
+}
+
+function shuffle<T>(items: T[]): T[] {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [items[i], items[j]] = [items[j], items[i]];
+  }
+  return items;
+}
+
 const blankOptions = (): Record<Letter, string> => ({
   A: '',
   B: '',
@@ -146,8 +165,12 @@ export default function Home() {
   const [ready, setReady] = useState(false);
   const [view, setView] = useState<View>('home');
   const [mode, setMode] = useState<PracticeMode>('all');
-  const [queue, setQueue] = useState<string[]>([]);
-  const [index, setIndex] = useState(0);
+  const [sessions, setSessions] = useState<PracticeSessions>({});
+  const { queue, index } = sessions[mode] ?? emptySession;
+  function canResumeMode(practiceMode: PracticeMode) {
+    const session = sessions[practiceMode];
+    return !!session && session.index < session.queue.length;
+  }
   const [editingId, setEditingId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -158,19 +181,21 @@ export default function Home() {
         if (Array.isArray(data.questions)) {
           const loadedQuestions = data.questions.map(normalizeQuestion);
           setQuestions(loadedQuestions);
-          if (data.session?.queue?.length) {
-            const validIds = new Set(
-              loadedQuestions.map((question) => question.id),
-            );
-            const savedQueue = data.session.queue as string[];
-            const savedIndex = Math.max(0, Number(data.session.index) || 0);
-            setQueue(savedQueue.filter((id) => validIds.has(id)));
-            setIndex(
-              savedQueue.slice(0, savedIndex).filter((id) => validIds.has(id))
-                .length,
-            );
-            setMode(data.session.mode || 'all');
+          const savedMode = data.session?.mode || 'all';
+          const stored: PracticeSessions = { [savedMode]: data.session, ...data.sessions };
+          const restored: PracticeSessions = {};
+          const validIds = new Set(loadedQuestions.map((question) => question.id));
+          for (const practiceMode of Object.keys(stored) as PracticeMode[]) {
+            const saved = stored[practiceMode];
+            if (Array.isArray(saved?.queue)) {
+              restored[practiceMode] = filterSession(
+                { queue: saved.queue, index: Math.max(0, Number(saved.index) || 0) },
+                (id) => validIds.has(id),
+              );
+            }
           }
+          setSessions(restored);
+          setMode(savedMode);
         }
       } catch {
         /* keep demo data */
@@ -183,9 +208,9 @@ export default function Home() {
     if (!ready) return;
     localStorage.setItem(
       STORAGE_KEY,
-      JSON.stringify({ questions, session: { queue, index, mode } }),
+      JSON.stringify({ questions, session: { queue, index, mode }, sessions }),
     );
-  }, [questions, queue, index, mode, ready]);
+  }, [questions, queue, index, mode, ready, sessions]);
 
   const stats = useMemo(() => {
     const attempts = questions.reduce((sum, q) => sum + q.attempts, 0);
@@ -209,57 +234,57 @@ export default function Home() {
     };
   }, [questions]);
 
-  function startPractice(nextMode: PracticeMode, resume = false) {
-    let ids: string[];
-    if (resume && queue.length && index < queue.length) ids = queue;
-    else if (nextMode === 'wrong')
-      ids = questions
-        .filter((q) => q.wrongCount > 0 && !q.mastered)
-        .map((q) => q.id);
-    else if (nextMode === 'hard')
-      ids = [...questions]
-        .filter((q) => q.wrongCount > 0)
-        .sort((a, b) => b.wrongCount - a.wrongCount)
-        .map((q) => q.id);
-    else if (nextMode === 'perfect')
-      ids = questions
-        .filter((q) => q.attempts > 0 && q.wrongCount === 0)
-        .map((q) => q.id);
-    else if (nextMode === 'wrong1')
-      ids = questions.filter((q) => q.wrongCount === 1).map((q) => q.id);
-    else if (nextMode === 'wrong2')
-      ids = questions.filter((q) => q.wrongCount === 2).map((q) => q.id);
-    else if (nextMode === 'wrong3plus')
-      ids = questions
-        .filter((q) => q.wrongCount >= 3)
-        .sort((a, b) => b.wrongCount - a.wrongCount)
-        .map((q) => q.id);
-    else ids = questions.map((q) => q.id);
-    setMode(nextMode);
-    setQueue(ids);
-    if (!resume) setIndex(0);
+  function openPractice(practiceMode: PracticeMode, session: PracticeSession) {
+    setSessions((saved) => ({ ...saved, [practiceMode]: session }));
+    setMode(practiceMode);
     setView('practice');
   }
 
+  function startPractice(nextMode: PracticeMode) {
+    const previous = sessions[nextMode];
+    if (previous && canResumeMode(nextMode)) {
+      openPractice(nextMode, previous);
+      return;
+    }
+    const candidates = questions.filter((q) => {
+      switch (nextMode) {
+        case 'wrong': return q.wrongCount > 0 && !q.mastered;
+        case 'hard': return q.wrongCount > 0;
+        case 'perfect': return q.attempts > 0 && q.wrongCount === 0;
+        case 'wrong1': return q.wrongCount === 1;
+        case 'wrong2': return q.wrongCount === 2;
+        case 'wrong3plus': return q.wrongCount >= 3;
+        default: return true;
+      }
+    });
+    shuffle(candidates);
+    if (nextMode === 'hard') candidates.sort((a, b) => b.wrongCount - a.wrongCount);
+    openPractice(nextMode, { queue: candidates.map((q) => q.id), index: 0 });
+  }
+
   function startPracticeAt(questionNumber: number) {
-    const ids = questions.map((q) => q.id);
-    const nextIndex = Math.min(
-      Math.max(Math.trunc(questionNumber) - 1, 0),
-      Math.max(ids.length - 1, 0),
-    );
-    setMode('all');
-    setQueue(ids);
-    setIndex(nextIndex);
-    setView('practice');
+    const question = questions[questionNumber - 1];
+    if (!question) return;
+    const saved = sessions.all;
+    if (saved && canResumeMode('all')) {
+      const position = saved.queue.indexOf(question.id);
+      const queue = position === -1 ? [...saved.queue, question.id] : saved.queue;
+      openPractice('all', { queue, index: position === -1 ? saved.queue.length : position });
+      return;
+    }
+    const remaining = shuffle(questions.filter((q) => q.id !== question.id).map((q) => q.id));
+    openPractice('all', { queue: [question.id, ...remaining], index: 0 });
   }
 
   function deleteQuestion(id: string) {
     setQuestions((items) => items.filter((q) => q.id !== id));
-    setQueue((items) => {
-      const removedAt = items.indexOf(id);
-      if (removedAt !== -1 && removedAt < index)
-        setIndex((current) => Math.max(0, current - 1));
-      return items.filter((questionId) => questionId !== id);
+    setSessions((saved) => {
+      const updated: PracticeSessions = {};
+      for (const practiceMode of Object.keys(saved) as PracticeMode[]) {
+        const session = saved[practiceMode];
+        if (session) updated[practiceMode] = filterSession(session, (questionId) => questionId !== id);
+      }
+      return updated;
     });
   }
 
@@ -302,8 +327,7 @@ export default function Home() {
       );
     if (!valid.length) throw new Error('备份格式不正确');
     setQuestions(valid);
-    setQueue([]);
-    setIndex(0);
+    setSessions({});
     return valid.length;
   }
 
@@ -348,8 +372,8 @@ export default function Home() {
               ? `继续第 ${index + 1} / ${queue.length} 题`
               : ''
           }
-          startPractice={startPractice}
-          resumePractice={() => startPractice(mode, true)}
+          startPractice={startPractice} canResumeMode={canResumeMode}
+          resumePractice={() => startPractice(mode)}
           startPracticeAt={startPracticeAt}
           setView={setView}
         />
@@ -391,7 +415,7 @@ export default function Home() {
           total={queue.length}
           mode={mode}
           onAnswer={finishAnswer}
-          onNext={() => setIndex((i) => i + 1)}
+          onNext={() => setSessions((saved) => ({ ...saved, [mode]: { queue, index: index + 1 } }))}
           onExit={() => setView('home')}
           onRestartWrong={() => startPractice('wrong')}
         />
@@ -460,6 +484,7 @@ function Dashboard({
   canResume,
   resumeLabel,
   startPractice,
+  canResumeMode,
   resumePractice,
   startPracticeAt,
   setView,
@@ -473,7 +498,7 @@ function Dashboard({
   };
   canResume: boolean;
   resumeLabel: string;
-  startPractice: (m: PracticeMode, r?: boolean) => void;
+  startPractice: (m: PracticeMode) => void; canResumeMode: (m: PracticeMode) => boolean;
   resumePractice: () => void;
   startPracticeAt: (questionNumber: number) => void;
   setView: (v: View) => void;
@@ -518,7 +543,7 @@ function Dashboard({
             <Button
               size="lg"
               className="mt-6 min-h-11 w-full sm:w-auto"
-              disabled={!stats.pending}
+              disabled={!stats.pending && !canResumeMode('hard')}
               onClick={() => startPractice('hard')}
             >
               <Flame />
@@ -536,13 +561,13 @@ function Dashboard({
               </span>
               <span>
                 <strong>全部题目</strong>
-                <small>{questions.length} 道题，顺序练习</small>
+                <small>{questions.length} 道题，随机练习</small>
               </span>
               <ArrowRight />
             </button>
             <button
               onClick={() => startPractice('wrong')}
-              disabled={!stats.pending}
+              disabled={!stats.pending && !canResumeMode('wrong')}
               className="action-card"
             >
               <span className="icon-chip warm">
@@ -599,27 +624,27 @@ function Dashboard({
               <PerformanceGroup
                 label="始终答对"
                 description="做过且从未答错"
-                count={stats.groups.perfect}
+                count={stats.groups.perfect} resumable={canResumeMode('perfect')}
                 tone="good"
                 onClick={() => startPractice('perfect')}
               />
               <PerformanceGroup
                 label="错 1 次"
                 description="累计答错一次"
-                count={stats.groups.wrong1}
+                count={stats.groups.wrong1} resumable={canResumeMode('wrong1')}
                 onClick={() => startPractice('wrong1')}
               />
               <PerformanceGroup
                 label="错 2 次"
                 description="累计答错两次"
-                count={stats.groups.wrong2}
+                count={stats.groups.wrong2} resumable={canResumeMode('wrong2')}
                 tone="warm"
                 onClick={() => startPractice('wrong2')}
               />
               <PerformanceGroup
                 label="错 3 次及以上"
                 description="优先强化薄弱题"
-                count={stats.groups.wrong3plus}
+                count={stats.groups.wrong3plus} resumable={canResumeMode('wrong3plus')}
                 tone="hot"
                 onClick={() => startPractice('wrong3plus')}
               />
@@ -665,12 +690,14 @@ function PerformanceGroup({
   label,
   description,
   count,
+  resumable,
   tone,
   onClick,
 }: {
   label: string;
   description: string;
   count: number;
+  resumable: boolean;
   tone?: 'good' | 'warm' | 'hot';
   onClick: () => void;
 }) {
@@ -684,7 +711,7 @@ function PerformanceGroup({
           : 'bg-secondary text-primary';
   return (
     <button
-      disabled={!count}
+      disabled={!count && !resumable}
       onClick={onClick}
       className="flex min-h-24 items-center gap-4 rounded-[18px] border bg-card p-4 text-left transition hover:border-primary/35 hover:shadow-sm disabled:cursor-not-allowed disabled:opacity-45"
     >
